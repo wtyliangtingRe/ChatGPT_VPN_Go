@@ -182,8 +182,13 @@ function Choose-Proxy($Candidates) {
     while ($true) {
         Show-Candidates $Candidates
         Say '  M = 手动输入本地 HTTP/Mixed 端口 / manual; 0 = 返回 / back'
+        if ($Candidates.Count -gt 0) { Say '  回车 = 测试优先候选（若是你信任的本地代理） / Enter = test first candidate' }
         $choice=(Read-Host '请选择你信任的代理 / Choose a proxy you trust').Trim()
-        if ($choice -eq '0' -or -not $choice) { return $null }
+        if ($choice -eq '0') { return $null }
+        if (-not $choice) {
+            if ($Candidates.Count -gt 0) { return $Candidates[0].Proxy }
+            return $null
+        }
         if ($choice -eq 'M') {
             $p=Normalize-LocalProxy (Read-Host '端口或地址 / port or address (e.g. 10808)')
             if ($p) { return $p }
@@ -303,7 +308,7 @@ function Save-Env([string]$Path,$Before,[string]$NewText) {
     } finally {
         if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
     }
-    return [pscustomobject]@{Path=$Path;Backup=$backup;Bytes=$newBytes}
+    return [pscustomobject]@{Path=$Path;Backup=$backup;Bytes=$newBytes;BeforeBytes=$Before.Bytes}
 }
 
 function Undo-Env($Change) {
@@ -312,10 +317,12 @@ function Undo-Env($Change) {
         throw 'File changed after repair; automatic rollback refused.'
     }
     if ($Change.Backup) {
+        $original=Read-EnvFile $Change.Backup
+        if (-not $original.Exists -or -not (Same-Bytes $original.Bytes $Change.BeforeBytes)) { throw 'Backup missing or changed; rollback refused.' }
         $tmp=$Change.Path+'.restore-'+[Guid]::NewGuid().ToString('N')
         try {
-            [IO.File]::Copy($Change.Backup,$tmp)
-            [IO.File]::Replace($tmp,$Change.Path,$null)
+            [IO.File]::WriteAllBytes($tmp,$original.Bytes)
+            [IO.File]::Replace($tmp,$Change.Path,[NullString]::Value)
         } finally { if ([IO.File]::Exists($tmp)) {[IO.File]::Delete($tmp)} }
     } else { [IO.File]::Delete($Change.Path) }
 }
@@ -366,7 +373,7 @@ function Network-Flow {
             continue
         }
         if (-not $base.Config -or -not $test.Config -or $base.Config -ne $test.Config -or
-            -not $test.OpenAI -or -not $test.Unmanaged) {
+            -not $test.OpenAI -or -not $test.Unmanaged -or -not $test.ProxyPresent) {
             Say '配置路径或网络策略不一致；只提供手动说明，不自动修改。 / Config/policy ambiguous.' Yellow
             return
         }
@@ -399,7 +406,7 @@ function Network-Flow {
         Say '--- 清除子进程临时代理后验证持久配置 / Verify saved config ---' Cyan
         $verify=Doctor -ClearProxy
         Show-Doctor $verify
-        if ($verify.State -eq 'ok' -and $verify.ProxyPresent -and $verify.Config -eq $test.Config) {
+        if ($verify.State -eq 'ok' -and $verify.ProxyPresent -and $verify.Config -eq $test.Config -and $verify.OpenAI -and $verify.Unmanaged) {
             Say 'CLI 验证通过。保持代理开启，重启 ChatGPT 后发送一条 Work 测试消息。' Green
             Say 'CLI verified. Restart desktop ChatGPT and test a new Work message.'
             Say '若界面仍失败，需检查桌面实际配置；此结果不是 GUI 已恢复的证明。'
@@ -443,7 +450,7 @@ function Assert-True([bool]$Condition,[string]$Name) {
 }
 
 function Test-PureFunctions {
-    # No network, no real config/credential access, no file writes.
+    # No network or real config/credential access. File tests use a temporary directory.
     Assert-True ((Normalize-LocalProxy '10808') -eq 'http://127.0.0.1:10808') 'numeric port'
     Assert-True ((Normalize-LocalProxy 'http://[::1]:7890') -eq 'http://[::1]:7890') 'IPv6 loopback'
     Assert-True (-not (Normalize-LocalProxy 'socks5://127.0.0.1:1080')) 'reject SOCKS'
@@ -470,6 +477,27 @@ function Test-PureFunctions {
     $rejected=$false
     try { [void](Build-EnvText ('SECRET="line1'+$nl+'line2"') 'http://127.0.0.1:10808' '') } catch { $rejected=$true }
     Assert-True $rejected 'reject multiline'
+    $dir=Join-Path ([IO.Path]::GetTempPath()) ('ChatGPT-VPN-Go-test-'+[Guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($dir)
+    try {
+        $file=Join-Path $dir '.env'
+        [IO.File]::WriteAllText($file,$old,(New-Object System.Text.UTF8Encoding($true)))
+        $before=Read-EnvFile $file
+        $change=Save-Env $file $before $new
+        $backup=Read-EnvFile $change.Backup
+        Assert-True ($backup.Exists -and (Same-Bytes $before.Bytes $backup.Bytes)) 'backup preserves original bytes'
+        $saved=Read-EnvFile $file
+        Assert-True ($saved.Bom -and $saved.Text -eq $new) 'write preserves UTF-8 BOM'
+        Undo-Env $change
+        $restored=Read-EnvFile $file
+        Assert-True (Same-Bytes $before.Bytes $restored.Bytes) 'restore exact bytes'
+        $newFile=Join-Path $dir 'new.env'
+        $change=Save-Env $newFile (Read-EnvFile $newFile) $new
+        Assert-True ((Read-EnvFile $newFile).Exists) 'create new .env'
+        Undo-Env $change
+        Assert-True (-not (Test-Path -LiteralPath $newFile)) 'rollback new .env'
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
+    Say 'All self-tests passed.' Green
 }
 
 function Main {
