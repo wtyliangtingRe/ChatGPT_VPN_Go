@@ -1,6 +1,5 @@
 @echo off
 setlocal
-cd /d "%USERPROFILE%"
 if not exist "%~dp0Troubleshoot.ps1" (
   echo Please extract the entire repository ZIP first.
   pause

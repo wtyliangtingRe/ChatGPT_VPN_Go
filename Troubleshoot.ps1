@@ -1,6 +1,11 @@
 ﻿# ChatGPT_VPN_Go - Windows PowerShell 5.1 / 7. No admin or telemetry.
 [CmdletBinding()]
-param([switch]$SelfTest)
+param(
+    [switch]$SelfTest,
+    [switch]$AgentReport,
+    [switch]$Network,
+    [string]$Proxy
+)
 $ErrorActionPreference='Stop'
 $script:Keys=@('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY')
 $script:Exe=$null
@@ -35,6 +40,8 @@ function Invoke-Native([string]$File,[string]$Arguments,[int]$TimeoutMs,
     $info.CreateNoWindow=$true
     $info.RedirectStandardOutput=$true
     $info.RedirectStandardError=$true
+    $info.StandardOutputEncoding=[Text.Encoding]::UTF8
+    $info.StandardErrorEncoding=[Text.Encoding]::UTF8
     if ($ClearProxy) {
         foreach ($key in $script:Keys) { $info.EnvironmentVariables.Remove($key) }
     }
@@ -61,32 +68,36 @@ function Invoke-Native([string]$File,[string]$Arguments,[int]$TimeoutMs,
 function Parse-Doctor([string]$Text) {
     $clean=[regex]::Replace($Text,([string][char]27+'\[[0-?]*[ -/]*[@-~]'),'')
     $state='unknown'
-    if ($clean -match '(?im)^\s*handshake result\s+HTTP\s+101\b' -or
-        $clean -match '(?im)\bwebsocket\s+connected\s+\(HTTP\s+101\b') {
+    $connected=($clean -match '(?im)^\s*handshake result\s+HTTP\s+101\b' -or
+        $clean -match '(?im)\bwebsocket\s+connected\s+\(HTTP\s+101\b')
+    $failed=$clean -match '(?i)Responses WebSocket failed|handshake transport error|websocket\s+failed'
+    if ($connected -and -not $failed) {
         $state='ok'
-    } elseif ($clean -match '(?i)Responses WebSocket failed|handshake transport error|websocket\s+failed') {
+    } elseif ($failed -and -not $connected) {
         $state='failed'
     }
-    $config=$null
-    if ($clean -match '(?im)^\s*config\.toml[ \t]+([A-Z]:\\[^\r\n]+?\\config\.toml)[ \t]*\r?$') {
-        $config=$Matches[1].Trim()
-    }
+    $paths=@([regex]::Matches($clean,'(?im)^[ \t]*config\.toml[ \t]+([A-Z]:\\[^\r\n]+?\\config\.toml)[ \t]*\r?$') |
+        ForEach-Object { $_.Groups[1].Value.Trim() } | Select-Object -Unique)
+    $config=if ($paths.Count -eq 1) { $paths[0] }
     [pscustomobject]@{
         State=$state;Config=$config
         OpenAI=($clean -match '(?im)^\s*model provider[ \t]+openai[ \t]*\r?$')
         Unmanaged=($clean -match '(?im)^\s*managed proxy[ \t]+not configured[ \t]*\r?$')
-        ProxyPresent=($clean -match '(?im)^\s*proxy env vars present\b')
+        ProxyPresent=($clean -match '(?im)^[ \t]*proxy env vars present\b[^\r\n]*\b(?:HTTPS?_PROXY|ALL_PROXY)\b')
     }
 }
 
 function Doctor([string]$Proxy='',[switch]$ClearProxy) {
     $over=@{}
     if ($Proxy) {
-        $over=@{HTTP_PROXY=$Proxy;HTTPS_PROXY=$Proxy;ALL_PROXY=$Proxy;NO_PROXY='localhost,127.0.0.1,::1'}
+        $bypass='localhost,127.0.0.1,::1'
+        if ($env:NO_PROXY) { $bypass=$env:NO_PROXY+','+$bypass }
+        $over=@{HTTP_PROXY=$Proxy;HTTPS_PROXY=$Proxy;ALL_PROXY=$Proxy;NO_PROXY=$bypass}
     }
     $result=Invoke-Native $script:Exe 'doctor --network-only' 45000 $over -ClearProxy:$ClearProxy
     $parsed=Parse-Doctor $result.Text
     if ($result.State -ne 'done') { $parsed.State=$result.State }
+    elseif ($result.Code -ne 0 -and $parsed.State -eq 'ok') { $parsed.State='unknown' }
     # Raw output stays in memory; no diagnostic log or credentials are uploaded.
     return $parsed
 }
@@ -113,16 +124,36 @@ function Normalize-LocalProxy([string]$Value) {
     return ('http://'+$address+':'+$port)
 }
 
-function Add-Candidate($List,[string]$Value,[string]$Source) {
+function Add-Candidate($List,[string]$Value,[string]$Source,[string]$Kind) {
     $proxy=Normalize-LocalProxy $Value
     if (-not $proxy) { return }
     if (@($List | Where-Object {$_.Proxy -eq $proxy}).Count -eq 0) {
-        [void]$List.Add([pscustomobject]@{Proxy=$proxy;Source=$Source})
+        [void]$List.Add([pscustomobject]@{Proxy=$proxy;Source=$Source;Kind=$Kind})
+    }
+}
+
+function Add-ListenerCandidates($List) {
+    # OS listener metadata only. No connections to candidate ports.
+    $names='^(?:xray(?:[-_].*)?|v2ray(?:n)?|mihomo(?:[-_].*)?|clash(?:[-_].*)?|clash-meta|clash-verge(?:[-_].*)?|flclash(?:core)?|sing-box(?:[-_].*)?|nekoray|nekobox|hiddify(?:[-_].*)?|hysteria(?:2)?|v2ray-core)$'
+    $procs=@{}
+    Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.ProcessName -match $names} |
+        ForEach-Object {$procs[[int]$_.Id]=$_.ProcessName}
+    if ($procs.Count -eq 0) { return }
+    $listeners=Get-NetTCPConnection -State Listen -ErrorAction Stop |
+        Where-Object {$procs.ContainsKey([int]$_.OwningProcess) -and
+            $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::')}
+    $common=@(10808,10809,7890,7897,7891,8080,8888,1080,20171,20172)
+    $ranked=$listeners | Sort-Object @{Expression={if ($_.LocalPort -in $common) {0} else {1}}},LocalPort |
+        Select-Object -First 20
+    foreach ($item in $ranked) {
+        $address=if ($item.LocalAddress -in @('::','::1')) {'[::1]'} else {'127.0.0.1'}
+        Add-Candidate $List ($address+':'+$item.LocalPort) ('local listener: '+$procs[[int]$item.OwningProcess]) 'listener'
     }
 }
 
 function Find-Proxies {
     $list=New-Object 'System.Collections.Generic.List[object]'
+    $warnings=New-Object 'System.Collections.Generic.List[string]'
     try {
         $inet=Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
         if ($inet.ProxyEnable -and $inet.ProxyServer) {
@@ -130,44 +161,37 @@ function Find-Proxies {
             foreach ($scheme in @('https','http')) {
                 foreach ($part in $parts) {
                     if ($part -match ('^\s*'+$scheme+'\s*=(.+)$')) {
-                        Add-Candidate $list $Matches[1] ('Windows system proxy ('+$scheme+')')
+                        Add-Candidate $list $Matches[1] ('Windows system proxy ('+$scheme+')') 'system'
                     }
                 }
             }
             foreach ($part in $parts) {
-                if ($part -notmatch '=') { Add-Candidate $list $part 'Windows system proxy' }
+                if ($part -notmatch '=') { Add-Candidate $list $part 'Windows system proxy' 'system' }
             }
         }
-        if ($inet.AutoConfigURL) { Say '  检测到 PAC；不自动执行。 / PAC detected; not evaluated.' Yellow }
-    } catch { Say '  无法读取系统代理。 / System proxy unavailable.' Yellow }
+        if ($inet.AutoConfigURL) { $warnings.Add('pac_configured') }
+    } catch { $warnings.Add('system_proxy_unavailable') }
     foreach ($key in @('HTTPS_PROXY','HTTP_PROXY','ALL_PROXY')) {
         foreach ($scope in @('Process','User','Machine')) {
             try {
                 $v=[Environment]::GetEnvironmentVariable($key,$scope)
-                if ($v) { Add-Candidate $list $v ($key+' ('+$scope+')') }
+                if ($v) { Add-Candidate $list $v ($key+' ('+$scope+')') 'environment' }
             } catch {}
         }
     }
-    # OS listener metadata only. No sweep of arbitrary ports or unknown processes.
-    try {
-        $names='^(?:xray(?:[-_].*)?|v2ray(?:n)?|mihomo(?:[-_].*)?|clash(?:[-_].*)?|clash-meta|clash-verge(?:[-_].*)?|flclash|sing-box(?:[-_].*)?|nekoray|nekobox|hiddify(?:[-_].*)?|hysteria(?:2)?|v2ray-core)$'
-        $procs=@{}
-        Get-Process -ErrorAction SilentlyContinue | Where-Object {$_.ProcessName -match $names} |
-            ForEach-Object {$procs[[int]$_.Id]=$_.ProcessName}
-        if ($procs.Count -gt 0) {
-            $listeners=@(Get-NetTCPConnection -State Listen -ErrorAction Stop |
-                Where-Object {$procs.ContainsKey([int]$_.OwningProcess) -and
-                    $_.LocalAddress -in @('127.0.0.1','::1','0.0.0.0','::')})
-            $common=@(10808,10809,7890,7897,7891,8080,8888,1080,20171,20172)
-            $listeners=@($listeners | Sort-Object @{Expression={if ($_.LocalPort -in $common) {0} else {1}}},LocalPort |
-                Select-Object -First 20)
-            foreach ($item in $listeners) {
-                $a=if ($item.LocalAddress -in @('::','::1')) {'[::1]'} else {'127.0.0.1'}
-                Add-Candidate $list ($a+':'+$item.LocalPort) ('local listener: '+$procs[[int]$item.OwningProcess])
-            }
+    try { Add-ListenerCandidates $list }
+    catch { $warnings.Add('listener_query_unavailable') }
+    return [pscustomobject]@{Candidates=$list.ToArray();Warnings=$warnings.ToArray()}
+}
+
+function Show-DiscoveryWarnings($Discovery) {
+    foreach ($warning in $Discovery.Warnings) {
+        switch ($warning) {
+            'pac_configured' { Say '  检测到 PAC；不自动执行。 / PAC detected; not evaluated.' Yellow }
+            'system_proxy_unavailable' { Say '  无法读取系统代理。 / System proxy unavailable.' Yellow }
+            'listener_query_unavailable' { Say '  无法枚举监听端口；仍可手动输入。 / Listener enumeration unavailable.' Yellow }
         }
-    } catch { Say '  无法枚举监听端口；仍可手动输入。 / Listener enumeration unavailable.' Yellow }
-    return $list.ToArray()
+    }
 }
 
 function Show-Candidates($Candidates) {
@@ -199,18 +223,25 @@ function Choose-Proxy($Candidates) {
     }
 }
 
+function Get-PreflightResult($Run) {
+    if ($Run.State -ne 'done' -or $Run.Text -notmatch '^\s*(\d{3}) (\d{3})\s*$') { return 'failed' }
+    $connect=$Matches[1]
+    $target=$Matches[2]
+    if ($connect -eq '407') { return 'authentication-required' }
+    if ($Run.Code -eq 0 -and $connect -like '2??' -and $target -match '^[234]\d\d$') {
+        return ('HTTP '+$target)
+    }
+    return 'failed'
+}
+
 function Test-HttpProxy([string]$Proxy) {
     $curl=Join-Path $env:SystemRoot 'System32\curl.exe'
     if (-not (Test-Path -LiteralPath $curl -PathType Leaf)) { return 'curl-unavailable' }
     # -q ignores curl config; no auth, redirects, TLS bypass or remote port scanning.
-    $argsText='-q --silent --show-error --connect-timeout 4 --max-time 9 --noproxy "" --proxy '+
-        $Proxy+' --output NUL --write-out "%{http_code}" https://chatgpt.com/'
+    $argsText='-q --silent --connect-timeout 4 --max-time 9 --noproxy "" --proxy '+
+        $Proxy+' --output NUL --write-out "%{http_connect} %{http_code}" https://chatgpt.com/'
     $r=Invoke-Native $curl $argsText 12000
-    if ($r.State -eq 'done' -and $r.Code -eq 0 -and $r.Text -match '^\s*([234]\d\d)\s*$') {
-        if ($Matches[1] -eq '407') { return 'authentication-required' }
-        return ('HTTP '+$Matches[1])
-    }
-    return 'failed'
+    return Get-PreflightResult $r
 }
 
 function Read-EnvFile([string]$Path) {
@@ -327,28 +358,87 @@ function Undo-Env($Change) {
     } else { [IO.File]::Delete($Change.Path) }
 }
 
+function Get-BaselineResult($Baseline) {
+    if ($Baseline.State -eq 'ok') { return 'baseline_ok' }
+    if ($Baseline.State -ne 'failed') { return 'baseline_inconclusive' }
+    if (-not $Baseline.OpenAI -or -not $Baseline.Unmanaged) { return 'manual_review' }
+    return 'choose_proxy'
+}
+
+function Get-ProxyTrial($Baseline,[string]$Endpoint) {
+    $trial=[pscustomobject]@{Result='preflight_failed';Preflight=(Test-HttpProxy $Endpoint);Proxied=$null}
+    if ($trial.Preflight -notlike 'HTTP *') { return $trial }
+    $trial.Proxied=Doctor $Endpoint -ClearProxy
+    $test=$trial.Proxied
+    if ($test.State -ne 'ok') {
+        $trial.Result='proxied_unconfirmed'
+    } elseif (-not $Baseline.Config -or -not $test.Config -or $Baseline.Config -ne $test.Config -or
+              -not $test.OpenAI -or -not $test.Unmanaged -or -not $test.ProxyPresent) {
+        $trial.Result='manual_review'
+    } else {
+        $trial.Result='proxy_confirmed'
+    }
+    return $trial
+}
+
+function Get-AgentReport([switch]$RunNetwork,[string]$SelectedProxy,[switch]$InvalidArguments) {
+    $ProgressPreference='SilentlyContinue'
+    $report=[ordered]@{
+        schemaVersion=1;result='inventory';cliFound=$null;candidates=@();warnings=@()
+        network=[ordered]@{baseline=$null;preflight=$null;proxied=$null}
+    }
+    if ($InvalidArguments) { $report.result='invalid_request';return $report }
+    try {
+        $script:Exe=Find-Codex
+        $report.cliFound=[bool]$script:Exe
+        $discovery=Find-Proxies
+        $report.candidates=@(foreach ($item in $discovery.Candidates) {
+            [ordered]@{proxy=$item.Proxy;source=$item.Kind}
+        })
+        $report.warnings=$discovery.Warnings
+        if (-not $RunNetwork) { return $report }
+        if (-not $script:Exe) { $report.result='cli_missing';return $report }
+        $baseline=Doctor
+        $report.network.baseline=$baseline.State
+        $report.result=Get-BaselineResult $baseline
+        if ($report.result -eq 'choose_proxy' -and $SelectedProxy) {
+            $trial=Get-ProxyTrial $baseline $SelectedProxy
+            $report.network.preflight=$trial.Preflight
+            if ($trial.Proxied) { $report.network.proxied=$trial.Proxied.State }
+            $report.result=$trial.Result
+        }
+    } catch {
+        # Only the fixed schema goes to stdout, including on a diagnostic error.
+        $report.result='error'
+    }
+    return $report
+}
+
 function Network-Flow {
     Say '--- 自动检测代理 / Proxy discovery ---' Cyan
-    $candidates=@(Find-Proxies)
-    Show-Candidates $candidates
+    $discovery=Find-Proxies
+    Show-DiscoveryWarnings $discovery
+    $candidates=$discovery.Candidates
     if (-not $script:Exe) {
+        Show-Candidates $candidates
         Say '未找到 Codex CLI。请更新客户端或按 README 定位 CLI。 / CLI not found.' Yellow
         return
     }
     Say '--- 默认环境 WebSocket 检测 / Baseline Doctor ---' Cyan
     $base=Doctor
     Show-Doctor $base
-    if ($base.State -eq 'ok') {
+    $baselineResult=Get-BaselineResult $base
+    if ($baselineResult -eq 'baseline_ok') {
         Say '当前 CLI 网络正常，不修改代理。若桌面仍异常，检查客户端配置目录、更新及运行时。' Green
         Say 'CLI network OK; GUI may have a different cause.'
         return
     }
-    if ($base.State -ne 'failed') {
+    if ($baselineResult -eq 'baseline_inconclusive') {
         Say '无法确认故障：可能是版本不支持 doctor、未登录或运行时异常。请参考 README。' Yellow
         Say 'Inconclusive baseline; no automatic repair.'
         return
     }
-    if (-not $base.OpenAI -or -not $base.Unmanaged) {
+    if ($baselineResult -eq 'manual_review') {
         Say '默认提供方或托管代理状态不明，不覆盖自定义或组织网络策略。' Yellow
         Say 'Custom/managed provider or unknown policy; automatic repair skipped.'
         return
@@ -356,24 +446,25 @@ function Network-Flow {
     while ($true) {
         $proxy=Choose-Proxy $candidates
         if (-not $proxy) { return }
-        Say ('--- HTTPS 预检 / HTTPS preflight: '+$proxy+' ---') Cyan
-        $http=Test-HttpProxy $proxy
-        Say ('  '+$http)
-        if ($http -notlike 'HTTP *') {
-            Say '端口未通过预检（或缺少 curl.exe）。确认 HTTP/Mixed 端口及代理在线；不写文件。' Yellow
-            Say 'Preflight failed. SOCKS-only ports are unsupported.'
+        Say ('--- HTTPS 预检与 WebSocket 对照 / Testing selected proxy: '+$proxy+' ---') Cyan
+        $trial=Get-ProxyTrial $base $proxy
+        Say ('  HTTPS: '+$trial.Preflight)
+        if ($trial.Result -eq 'preflight_failed') {
+            if ($trial.Preflight -eq 'authentication-required') {
+                Say '代理要求认证 (407)。请查看代理客户端的认证设置，本工具不接收密码。 / Proxy authentication required.' Yellow
+            } else {
+                Say '端口未通过预检（或缺少 curl.exe）。确认 HTTP/Mixed 端口及代理在线。 / Check HTTP/Mixed port and curl.' Yellow
+            }
             continue
         }
-        Say '--- 指定代理的 WebSocket 对照测试 / Proxied Doctor ---' Cyan
-        $test=Doctor $proxy -ClearProxy
+        $test=$trial.Proxied
         Show-Doctor $test
-        if ($test.State -ne 'ok') {
+        if ($trial.Result -eq 'proxied_unconfirmed') {
             Say 'HTTP 可达不代表 WebSocket 可用。尝试其他获授权节点或端口；未修改文件。' Yellow
             Say 'No successful WebSocket handshake; no changes.'
             continue
         }
-        if (-not $base.Config -or -not $test.Config -or $base.Config -ne $test.Config -or
-            -not $test.OpenAI -or -not $test.Unmanaged -or -not $test.ProxyPresent) {
+        if ($trial.Result -eq 'manual_review') {
             Say '配置路径或网络策略不一致；只提供手动说明，不自动修改。 / Config/policy ambiguous.' Yellow
             return
         }
@@ -404,9 +495,10 @@ function Network-Flow {
         }
         if ($change.Backup) { Say ('备份 / Backup: '+$change.Backup) Green }
         Say '--- 清除子进程临时代理后验证持久配置 / Verify saved config ---' Cyan
-        $verify=Doctor -ClearProxy
-        Show-Doctor $verify
-        if ($verify.State -eq 'ok' -and $verify.ProxyPresent -and $verify.Config -eq $test.Config -and $verify.OpenAI -and $verify.Unmanaged) {
+        $verify=$null
+        try { $verify=Doctor -ClearProxy;Show-Doctor $verify }
+        catch { Say '无法完成验证。 / Verification could not finish.' Yellow }
+        if ($verify -and $verify.State -eq 'ok' -and $verify.ProxyPresent -and $verify.Config -eq $test.Config -and $verify.OpenAI -and $verify.Unmanaged) {
             Say 'CLI 验证通过。保持代理开启，重启 ChatGPT 后发送一条 Work 测试消息。' Green
             Say 'CLI verified. Restart desktop ChatGPT and test a new Work message.'
             Say '若界面仍失败，需检查桌面实际配置；此结果不是 GUI 已恢复的证明。'
@@ -497,7 +589,6 @@ function Test-PureFunctions {
         Undo-Env $change
         Assert-True (-not (Test-Path -LiteralPath $newFile)) 'rollback new .env'
     } finally { Remove-Item -LiteralPath $dir -Recurse -Force }
-    Say 'All self-tests passed.' Green
 }
 
 function Main {
@@ -508,7 +599,7 @@ function Main {
         return
     }
     $script:Exe=Find-Codex
-    Say 'ChatGPT_VPN_Go - Windows 自查与引导修复 / Troubleshooter v1.0' Cyan
+    Say 'ChatGPT_VPN_Go - Windows 自查与引导修复 / Troubleshooter v1.1' Cyan
     Say '非官方工具；仅在获授权网络上使用。 / Community tool; authorized networks only.'
     Say '不上传诊断数据，不修改 Windows 代理或 ACL，不关闭证书验证。'
     if ($script:Exe) { Say '已找到 Codex CLI / Codex CLI found.' Green }
@@ -526,7 +617,7 @@ function Main {
         switch ($choice) {
             '1' { Network-Flow }
             '2' { Login-Flow }
-            '3' { $c=@(Find-Proxies);Show-Candidates $c }
+            '3' { $d=Find-Proxies;Show-DiscoveryWarnings $d;Show-Candidates $d.Candidates }
             '4' {
                 $path=(Read-Host '完整目录路径，留空取消 / Absolute directory').Trim('"').Trim()
                 if ($path) {
@@ -541,8 +632,25 @@ function Main {
         }
     }
 }
+if ($AgentReport) {
+    $endpoint=Normalize-LocalProxy $Proxy
+    $invalid=$SelfTest -or ($PSBoundParameters.ContainsKey('Proxy') -and (-not $Network -or -not $endpoint))
+    $report=Get-AgentReport -RunNetwork:$Network -SelectedProxy $endpoint -InvalidArguments:$invalid 3>$null 4>$null 5>$null 6>$null
+    ConvertTo-Json -InputObject $report -Depth 5 -Compress
+    if ($report.result -eq 'invalid_request') { exit 2 }
+    if ($report.result -eq 'error') { exit 1 }
+    exit 0
+}
+if ($Network -or $PSBoundParameters.ContainsKey('Proxy')) {
+    Say '请将 -Network 和 -Proxy 用于 -AgentReport。 / These options require -AgentReport.' Yellow
+    exit 2
+}
 try {
-    if ($SelfTest) { Test-PureFunctions } else { Main }
+    if ($SelfTest) {
+        Test-PureFunctions
+        & (Join-Path $PSScriptRoot 'tests\Diagnostics.Tests.ps1')
+        Say 'All self-tests passed.' Green
+    } else { Main }
 } catch {
     Say ('诊断停止。 / Stopped: '+$_.Exception.GetType().Name) Red
     if ($SelfTest) { Say $_.Exception.Message Red }

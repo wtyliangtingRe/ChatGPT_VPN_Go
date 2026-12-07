@@ -2,13 +2,13 @@
 
 **Windows ChatGPT 桌面版 Work / Codex 故障排查：不启用 TUN 的代理配置，以及登录凭据保存错误。**
 
-[English quick guide](#english-quick-guide) · [官方服务状态](https://status.openai.com/) · [Codex 官方仓库](https://github.com/openai/codex)
+[English quick guide](#english-quick-guide) · [Agent 排障指南](AGENTS.md) · [官方服务状态](https://status.openai.com/) · [Codex 官方仓库](https://github.com/openai/codex)
 
 > 这是 2026 年 11 月 29–30 日一次 Windows 实机排障的脱敏记录，不是 OpenAI 官方工具或通用修复保证。测试的 Codex Doctor 版本为 `0.171.0-alpha.13.2`。不同版本、安装方式、网络和账户的行为可能不同。请仅使用你有权使用的网络与代理，遵守适用规定和组织网络策略。
 
-## 一键自查工具（v1.0 · Windows 10/11）
+## 一键自查工具（v1.1 · Windows 10/11）
 
-**[下载完整 ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip) → 解压全部文件 → 双击 `Start.bat`。** 不需要安装 Python、Node.js 或额外模块，不需要管理员权限；依赖 Windows PowerShell 5.1、系统 `curl.exe` 和可用的 Codex CLI（网络修复/登录恢复）。首次运行前请先阅读代码与说明，仅在获得授权的网络上使用。脚本启动器的 `ExecutionPolicy Bypass` 仅作用于此次 PowerShell 进程，不永久修改系统策略；不要绕过组织强制的执行限制。
+**[下载完整 ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip) → 解压全部文件 → 双击 `Start.bat`。** 用普通 Windows 用户运行即可。查端口和离线自测只需要 Windows PowerShell 5.1。网络对照还会调用 Codex CLI 和系统 `curl.exe`，登录恢复会调用 Codex CLI。首次运行前请检查脚本，按所在组织的网络和执行策略使用。启动器的 `ExecutionPolicy Bypass` 仅作用于本次 PowerShell 进程。
 
 | 菜单 | 功能 |
 | --- | --- |
@@ -18,9 +18,17 @@
 | `4` | 可选：指定本次运行的 `CODEX_HOME`，不会修改 Windows 用户/系统变量 |
 | `0` | 退出 |
 
+### 交给你的 Agent 排查
+
+可以直接把下面这句话和具体报错发给能操作这台 Windows 电脑的 Agent。
+
+> 我的 Windows 版 ChatGPT / Codex 遇到了「填写症状或报错」。请按 https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/blob/main/AGENTS.md 帮我从只读自查开始。我不清楚本机代理端口，需要改配置或重新登录时，请先告诉我原因。
+
+只读入口 `Troubleshoot.ps1 -AgentReport` 默认在本机查找 CLI 和候选端口，输出一行 JSON。需要联网时再加 `-Network`。如果它帮你把 Work 修好了，欢迎回来点颗 ⭐。命令、结果代码和登录故障的处理步骤都在 [AGENTS.md](AGENTS.md)。
+
 ### 自动识别 VPN 的本地代理端口
 
-本工具依次检查启用的 Windows 手动系统代理、当前/用户/系统代理环境变量，以及常见代理进程的本地 TCP 监听端口（如 Xray、v2rayN、Clash/Mihomo、FlClash、sing-box）。它会把系统代理候选优先列出。例如 `127.0.0.1:10808` 或 `127.0.0.1:7890`，但不会将这些端口写死。若第一项就是你信任的代理，按回车测试它即可；也可选择其他编号或输入 `M` 手动填写。
+本工具依次检查启用的 Windows 手动系统代理、当前/用户/系统代理环境变量，以及常见代理进程的本地 TCP 监听端口（如 Xray、v2rayN、Clash/Mihomo、FlClash / FlClashCore、sing-box）。它会把系统代理候选优先列出。例如 `127.0.0.1:10808` 或 `127.0.0.1:7890`，但不会将这些端口写死。若第一项就是你信任的代理，按回车测试它即可；也可选择其他编号或输入 `M` 手动填写。
 
 监听端口不等于 HTTP/Mixed 代理，可能是 SOCKS、控制接口或其他服务。工具不盲扫所有端口、不自动执行 PAC 脚本、不读取 VPN 订阅或密码，也不接管 VPN 路由。仅在你选择可信候选后，向固定的 `https://chatgpt.com/` 执行带正常 TLS 验证的 HTTPS 预检，然后使用 Codex Doctor 测试真正的 WebSocket。纯 TUN/VPN（没有本地 HTTP 代理）、SOCKS-only、远程或需要代理认证的配置不在自动修复范围内。
 
@@ -30,7 +38,7 @@
 | --- | --- |
 | 默认 Doctor 已显示 HTTP 101 | 不修改配置；提示继续排查桌面实际环境、运行时与版本 |
 | 默认握手失败，但指定可信代理后成功 | 显示 Doctor 实际配置目录及拟使用的端口；输入 `FIX` 后备份并更新该目录 `.env` |
-| HTTPS 预检失败 | 提示检查代理是否在线，以及 HTTP/Mixed 端口是否选对；可换候选 |
+| HTTPS 预检失败 | 区分代理要求认证（407）、缺少系统 `curl.exe` 和普通连接失败。可回代理客户端核对 HTTP/Mixed 端口。 |
 | HTTPS 正常，WebSocket 仍失败 | 不写入文件；提示检查节点或 WebSocket 支持 |
 | Doctor 版本不兼容、配置路径/托管策略不明确或 CLI 不存在 | 不自动写入；转手动指南 |
 | 写入 `.env` 后清除临时代理仍无法通过验证 | 尝试恢复原文件（如文件已被其他程序改动，则停止自动回滚） |
@@ -42,7 +50,9 @@
 
 ### 测试状态
 
-本仓库的手动解决流程已经在原始 Windows 案例中验证；**新增自动化脚本 v1.0 尚未在 Windows 实机运行验证**。`Self-Test.bat` 提供离线自测入口，检查端口解析、拒绝远程/SOCKS/带凭据代理、Doctor 输出解析、配置保留、复杂配置拒绝、备份与回滚；只使用虚构输入和临时目录，不访问真实 Codex 配置或网络。自测通过也不代表所有 VPN 软件、Codex 版本和实际桌面功能均兼容。脚本目前优先定位打包版 `OpenAI.Codex` 的可执行文件，或 PATH 中的 `codex.exe`；只提供 npm 命令 shim 的独立安装方式需要参考下方手动指南。配置目录仅识别常见 Windows 盘符绝对路径，特殊路径采用手动处理。
+原始 Windows 案例验证了手动流程，包括重启桌面后实际发送 Work 消息。v1.1 的 `Self-Test.bat` 使用虚构输入和临时文件，覆盖端口发现、HTTPS 与 WebSocket 判断、只读报告、配置保留和备份回滚。离线自测已在 Windows PowerShell 5.1 和 PowerShell 7.7 通过。本轮测试环境限制 TCP 回环连接（Windows 10013），代理 407 分支使用模拟的 curl 输出验证。用真实代理、真实账号从菜单修复到桌面发送，仍需在遇到故障的电脑上验证。
+
+脚本优先定位打包版 `OpenAI.Codex` 或 PATH 中的 `codex.exe`。只有 npm 命令包装器时可走下面的手动指南。自动识别配置目录支持常见 Windows 盘符绝对路径。
 
 源码：[Start.bat](Start.bat) · [Troubleshoot.ps1](Troubleshoot.ps1) · [Self-Test.bat](Self-Test.bat)
 
@@ -79,13 +89,14 @@ Set-Location $env:USERPROFILE
 ### 2.2 检查系统代理端口和真实配置目录
 
 ```powershell
-(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings').ProxyServer
+Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' |
+    Select-Object ProxyEnable,ProxyServer
 $env:CODEX_HOME
 [Environment]::GetEnvironmentVariable('CODEX_HOME','User')
 [Environment]::GetEnvironmentVariable('CODEX_HOME','Machine')
 ```
 
-代理地址应以你的代理客户端实际显示的 **HTTP / Mixed 端口** 为准。常见示例为 `127.0.0.1:10808` 或 `127.0.0.1:7890`，但并非所有软件都用这些端口。SOCKS-only 端口不能直接当作 HTTP 代理端口。
+只有 `ProxyEnable` 为 `1` 时，`ProxyServer` 才代表已启用的手动系统代理。关闭系统代理后仍可能看到上次保存的地址。实际测试请以代理客户端显示的 **HTTP / Mixed 端口** 为准。`127.0.0.1:10808` 和 `127.0.0.1:7890` 都是示例，SOCKS-only 端口需要单独处理。
 
 尤其要看 `doctor` 输出中的 `config.toml` 路径。默认用户级配置通常是 `%USERPROFILE%\.codex\config.toml`，但若使用自定义 `CODEX_HOME`，可能位于其他磁盘。修改错误目录不会影响当前运行的 Codex。
 
@@ -97,7 +108,7 @@ $env:CODEX_HOME
 $env:HTTP_PROXY  = 'http://127.0.0.1:10808'
 $env:HTTPS_PROXY = $env:HTTP_PROXY
 $env:ALL_PROXY   = $env:HTTP_PROXY
-$env:NO_PROXY    = 'localhost,127.0.0.1,::1'
+$env:NO_PROXY    = (@($env:NO_PROXY, 'localhost', '127.0.0.1', '::1') | Where-Object { $_ }) -join ','
 & $exe doctor --network-only
 ```
 
@@ -229,7 +240,11 @@ if (Test-Path -LiteralPath $authFile) {
 
 ## English quick guide
 
-**One-click tool (Windows):** [Download the repository ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip), extract all files, double-click `Start.bat` as a normal user. Menu 1 discovers candidate local HTTP proxy endpoints, compares default and explicit-proxy Codex Doctor results, and offers a backed-up `.env` change only after successful WebSocket handshake and explicit `FIX` confirmation. It verifies the saved config and attempts rollback on failure. Menu 2 requires `RELOGIN` before logging out. Menu 3 only discovers ports. Menu 4 sets `CODEX_HOME` for the tool process only. Press Enter to test the first listed trusted proxy, or select another candidate. `Self-Test.bat` runs offline fixture and temporary-file tests. **The manual procedure was tested in the original Windows case; this new automation has not yet been executed on Windows.** No telemetry, no global proxy changes, no TLS bypass. HTTP/Mixed loopback proxies only; pure VPN/TUN, PAC, SOCKS-only, remote and authenticated proxies require separate manual handling.
+Download the [repository ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip), extract it, and double-click `Start.bat` as a normal Windows user. Choose `1` for a disabled Work send button, `2` for a sign-in persistence error, or `3` to list local proxy candidates. Menu `4` selects `CODEX_HOME` for the current tool session. Menu `1` offers a backed-up `.env` change after a successful WebSocket comparison and explicit `FIX` confirmation. Menu `2` requires `RELOGIN` before signing out.
+
+**Helping someone as an agent?** Start on the affected Windows PC with `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\Troubleshoot.ps1 -AgentReport`. It emits one JSON object. Network diagnostics are opt-in with `-Network`. A specific HTTP/Mixed loopback port can then be supplied with `-Proxy` after the user confirms it. The result codes, confirmation points, desktop check and optional Star invitation are in [AGENTS.md](AGENTS.md).
+
+`Self-Test.bat` runs offline checks. The v1.1 tests passed under Windows PowerShell 5.1 and PowerShell 7.7. TCP loopback was restricted in the test environment (Windows 10013), so the 407 case used a curl output fixture. The original manual repair was verified on the affected desktop. A full v1.1 repair with a real proxy, sign-in and desktop Work send still needs a matching affected system.
 
 This is a community troubleshooting note based on a Windows case from November 29–30, 2026. Two distinct issues were resolved. It is not an official OpenAI fix or a guarantee for other versions.
 
