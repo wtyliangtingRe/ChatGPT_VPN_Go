@@ -6,6 +6,50 @@
 
 > 这是 2026 年 11 月 29–30 日一次 Windows 实机排障的脱敏记录，不是 OpenAI 官方工具或通用修复保证。测试的 Codex Doctor 版本为 `0.171.0-alpha.13.2`。不同版本、安装方式、网络和账户的行为可能不同。请仅使用你有权使用的网络与代理，遵守适用规定和组织网络策略。
 
+## 一键自查工具（v1.0 · Windows 10/11）
+
+**[下载完整 ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip) → 解压全部文件 → 双击 `Start.bat`。** 不需要安装 Python、Node.js 或额外模块，不需要管理员权限；依赖 Windows PowerShell 5.1、系统 `curl.exe` 和可用的 Codex CLI（网络修复/登录恢复）。首次运行前请先阅读代码与说明，仅在获得授权的网络上使用。脚本启动器的 `ExecutionPolicy Bypass` 仅作用于此次 PowerShell 进程，不永久修改系统策略；不要绕过组织强制的执行限制。
+
+| 菜单 | 功能 |
+| --- | --- |
+| `1` | Work 发送按钮灰色：自动发现本地代理 → 默认 Doctor → 指定代理的 HTTPS 预检与 WebSocket 对照实验 → 按条件给出修复 |
+| `2` | `persist_failed / 1307`：经确认后调用官方 CLI 退出和重新登录 |
+| `3` | 仅发现本地代理候选端口，不执行网络测试或修改文件 |
+| `4` | 可选：指定本次运行的 `CODEX_HOME`，不会修改 Windows 用户/系统变量 |
+| `0` | 退出 |
+
+### 自动识别 VPN 的本地代理端口
+
+本工具依次检查启用的 Windows 手动系统代理、当前/用户/系统代理环境变量，以及常见代理进程的本地 TCP 监听端口（如 Xray、v2rayN、Clash/Mihomo、FlClash、sing-box）。它会把系统代理候选优先列出。例如 `127.0.0.1:10808` 或 `127.0.0.1:7890`，但不会将这些端口写死。若第一项就是你信任的代理，按回车测试它即可；也可选择其他编号或输入 `M` 手动填写。
+
+监听端口不等于 HTTP/Mixed 代理，可能是 SOCKS、控制接口或其他服务。工具不盲扫所有端口、不自动执行 PAC 脚本、不读取 VPN 订阅或密码，也不接管 VPN 路由。仅在你选择可信候选后，向固定的 `https://chatgpt.com/` 执行带正常 TLS 验证的 HTTPS 预检，然后使用 Codex Doctor 测试真正的 WebSocket。纯 TUN/VPN（没有本地 HTTP 代理）、SOCKS-only、远程或需要代理认证的配置不在自动修复范围内。
+
+### 根据诊断结果处理
+
+| 结果 | 工具的处理 |
+| --- | --- |
+| 默认 Doctor 已显示 HTTP 101 | 不修改配置；提示继续排查桌面实际环境、运行时与版本 |
+| 默认握手失败，但指定可信代理后成功 | 显示 Doctor 实际配置目录及拟使用的端口；输入 `FIX` 后备份并更新该目录 `.env` |
+| HTTPS 预检失败 | 提示检查代理是否在线，以及 HTTP/Mixed 端口是否选对；可换候选 |
+| HTTPS 正常，WebSocket 仍失败 | 不写入文件；提示检查节点或 WebSocket 支持 |
+| Doctor 版本不兼容、配置路径/托管策略不明确或 CLI 不存在 | 不自动写入；转手动指南 |
+| 写入 `.env` 后清除临时代理仍无法通过验证 | 尝试恢复原文件（如文件已被其他程序改动，则停止自动回滚） |
+| `persist_failed / 1307` | 选择菜单 `2`，输入 `RELOGIN` 后才调用 CLI 登出与登录；不会自动修改 ACL |
+
+修改前请保存任务并退出桌面客户端。脚本仅更新四个代理变量，尽量保留其他配置和 `NO_PROXY` 原有排除项，拒绝复杂/多行或重复代理变量配置；原文件备份为同目录 `.env.bak-日期时间-随机后缀`。备份可能含有其他敏感设置，不要上传或分享。原文件不存在时直接创建 `.env`。验证通过仍需重启桌面 ChatGPT 并实际发送 Work 消息；CLI 的 HTTP 101 不能证明 GUI 已修复。
+
+需要恢复旧设置时，先关闭客户端，将备份恢复为 `.env`（若已有新的配置改动，先检查差异）；如果原本没有 `.env`，只在确认新文件没有其他需要保留的设置时删除它。工具不主动结束任何客户端进程，不改全局代理、注册表或 Windows ACL，不重装软件，不上传日志或读取 `auth.json`。登录恢复会改变对应的本地认证状态。
+
+### 测试状态
+
+本仓库的手动解决流程已经在原始 Windows 案例中验证；**新增自动化脚本 v1.0 尚未在 Windows 实机运行验证**。`Self-Test.bat` 提供离线自测入口，检查端口解析、拒绝远程/SOCKS/带凭据代理、Doctor 输出解析、配置保留、复杂配置拒绝、备份与回滚；只使用虚构输入和临时目录，不访问真实 Codex 配置或网络。自测通过也不代表所有 VPN 软件、Codex 版本和实际桌面功能均兼容。脚本目前优先定位打包版 `OpenAI.Codex` 的可执行文件，或 PATH 中的 `codex.exe`；只提供 npm 命令 shim 的独立安装方式需要参考下方手动指南。配置目录仅识别常见 Windows 盘符绝对路径，特殊路径采用手动处理。
+
+源码：[Start.bat](Start.bat) · [Troubleshoot.ps1](Troubleshoot.ps1) · [Self-Test.bat](Self-Test.bat)
+
+---
+
+以下是完整的手动排障指南，适合一键工具无法确认故障或需要深入排查时使用。
+
 ## 1. 先区分两个故障
 
 | 症状 | 优先排查 | 本案例有效的处理 |
@@ -184,6 +228,8 @@ if (Test-Path -LiteralPath $authFile) {
 以上官方资料解释网络要求、配置和 Windows 错误码；`.env` 持久化及两种恢复流程来自本案例的实测，不是官方针对这些故障发布的保证。
 
 ## English quick guide
+
+**One-click tool (Windows):** [Download the repository ZIP](https://github.com/wtyliangtingRe/ChatGPT_VPN_Go/archive/refs/heads/main.zip), extract all files, double-click `Start.bat` as a normal user. Menu 1 discovers candidate local HTTP proxy endpoints, compares default and explicit-proxy Codex Doctor results, and offers a backed-up `.env` change only after successful WebSocket handshake and explicit `FIX` confirmation. It verifies the saved config and attempts rollback on failure. Menu 2 requires `RELOGIN` before logging out. Menu 3 only discovers ports. Menu 4 sets `CODEX_HOME` for the tool process only. Press Enter to test the first listed trusted proxy, or select another candidate. `Self-Test.bat` runs offline fixture and temporary-file tests. **The manual procedure was tested in the original Windows case; this new automation has not yet been executed on Windows.** No telemetry, no global proxy changes, no TLS bypass. HTTP/Mixed loopback proxies only; pure VPN/TUN, PAC, SOCKS-only, remote and authenticated proxies require separate manual handling.
 
 This is a community troubleshooting note based on a Windows case from November 29–30, 2026. Two distinct issues were resolved. It is not an official OpenAI fix or a guarantee for other versions.
 
